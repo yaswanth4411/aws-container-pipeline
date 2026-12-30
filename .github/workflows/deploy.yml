@@ -1,0 +1,76 @@
+name: Test and deploy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  APP_NAME: container-pipeline-demo
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements-dev.txt
+      - run: pytest -q
+
+  deploy:
+    needs: test
+    # Skipped until setup is finished and the two repository variables exist.
+    if: github.event_name == 'push' && vars.AWS_ROLE_ARN != ''
+    runs-on: ubuntu-latest
+    environment: production
+    # Only one deployment or rollback runs at a time.
+    concurrency:
+      group: production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Sign in to AWS without stored keys
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Sign in to ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build the image and test it before pushing
+        env:
+          IMAGE: ${{ steps.ecr.outputs.registry }}/${{ env.APP_NAME }}:${{ github.sha }}
+        run: |
+          docker build --build-arg "APP_VERSION=$GITHUB_SHA" -t "$IMAGE" .
+          docker run -d --name candidate -p 8080:8080 "$IMAGE"
+          curl -fsS --retry 10 --retry-delay 1 --retry-all-errors http://localhost:8080/health
+          version="$(curl -fsS http://localhost:8080/version)"
+          [[ "$version" == *"$GITHUB_SHA"* ]]
+          docker rm -f candidate
+
+      - name: Push the image
+        env:
+          IMAGE: ${{ steps.ecr.outputs.registry }}/${{ env.APP_NAME }}:${{ github.sha }}
+        run: |
+          # Tags can't be overwritten, so a re-run uses the image that is already there.
+          if aws ecr describe-images --repository-name "$APP_NAME" --image-ids "imageTag=$GITHUB_SHA" >/dev/null 2>&1; then
+            echo "Image already pushed"
+          else
+            docker push "$IMAGE"
+          fi
+
+      - name: Deploy and check
+        run: bash scripts/deploy.sh "$GITHUB_SHA"

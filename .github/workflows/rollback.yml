@@ -1,0 +1,34 @@
+name: Roll back
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Full git commit to restore. Leave empty for the previous version.
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  rollback:
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency:
+      group: production
+      cancel-in-progress: false
+    env:
+      APP_NAME: container-pipeline-demo
+      AWS_REGION: ${{ vars.AWS_REGION }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Restore the older version and check it
+        env:
+          VERSION: ${{ inputs.version }}
+        run: bash scripts/deploy.sh "${VERSION:---previous}"

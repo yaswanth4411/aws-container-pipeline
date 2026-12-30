@@ -1,0 +1,74 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Updated by every deployment - the running ECS service.
+
+Parameters:
+  AppName: {Type: String}
+  RepositoryUri: {Type: String}
+  ImageTag:
+    Type: String
+    Description: Git commit that is live
+  PreviousImageTag:
+    Type: String
+    Default: none
+    Description: Git commit that was live before this one. The rollback workflow uses it.
+  ClusterName: {Type: String}
+  Subnets: {Type: "List<AWS::EC2::Subnet::Id>"}
+  SecurityGroup: {Type: "AWS::EC2::SecurityGroup::Id"}
+  ExecutionRoleArn: {Type: String}
+
+Resources:
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Ref AppName
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: "256"
+      Memory: "512"
+      ExecutionRoleArn: !Ref ExecutionRoleArn
+      RuntimePlatform: {CpuArchitecture: X86_64, OperatingSystemFamily: LINUX}
+      ContainerDefinitions:
+        - Name: app
+          Image: !Sub "${RepositoryUri}:${ImageTag}"
+          Essential: true
+          PortMappings: [{ContainerPort: 8080, Protocol: tcp}]
+          HealthCheck:
+            Command:
+              - CMD
+              - python
+              - -c
+              - import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)
+            Interval: 10
+            Timeout: 5
+            Retries: 3
+            StartPeriod: 15
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Sub "/ecs/${AppName}"
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: app
+
+  Service:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: !Ref AppName
+      Cluster: !Ref ClusterName
+      LaunchType: FARGATE
+      DesiredCount: 1
+      TaskDefinition: !Ref TaskDefinition
+      DeploymentConfiguration:
+        # Start the new task and wait until it is healthy before stopping the old one.
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+        # If new tasks keep failing, ECS stops the deployment and restores the old version.
+        DeploymentCircuitBreaker: {Enable: true, Rollback: true}
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          Subnets: !Ref Subnets
+          SecurityGroups: [!Ref SecurityGroup]
+
+Outputs:
+  LiveImageTag: {Value: !Ref ImageTag}
+  PreviousImageTag: {Value: !Ref PreviousImageTag}
